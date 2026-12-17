@@ -18,7 +18,6 @@ import {
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 
-import heroAsset from "@/assets/hero.png.asset.json";
 import { Brand } from "@/components/brand";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { beginTest, getTests } from "@/lib/exam.functions";
@@ -112,14 +111,11 @@ function Index() {
 
       <section className="relative isolate overflow-hidden rounded-[2rem] bg-navy text-navy-foreground shadow-(--shadow-card)">
         <img
-          src={heroAsset.url}
-          alt=""
+          src="/hero.png"
+          alt="14-Maktab"
           width={1792}
           height={1008}
           fetchPriority="high"
-          onError={(e) => {
-            e.currentTarget.style.display = "none";
-          }}
           className="absolute inset-0 -z-10 h-full w-full object-cover object-right"
         />
         <div className="absolute inset-0 -z-10 bg-linear-to-r from-navy via-navy/80 to-transparent sm:via-navy/50" />

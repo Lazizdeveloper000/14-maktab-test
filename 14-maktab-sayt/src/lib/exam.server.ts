@@ -32,8 +32,29 @@ export const IMAGE_BUCKET = "question-images";
 
 export class UserError extends Error {}
 
+const SUPABASE_COOLDOWN_MS = 60_000;
+let supabaseFailedAt = 0;
+
 export function hasSupabaseAdminEnv(): boolean {
   return Boolean(process.env["SUPABASE_URL"]?.trim() && process.env["SUPABASE_SERVICE_ROLE_KEY"]?.trim());
+}
+
+export function shouldUseSupabase(): boolean {
+  if (!hasSupabaseAdminEnv()) return false;
+  if (supabaseFailedAt && Date.now() - supabaseFailedAt < SUPABASE_COOLDOWN_MS) return false;
+  return true;
+}
+
+export async function runWithDbFallback<T>(supabaseFn: () => Promise<T>, localFn: () => Promise<T>): Promise<T> {
+  if (!shouldUseSupabase()) return localFn();
+  try {
+    return await supabaseFn();
+  } catch (err) {
+    if (err instanceof UserError) throw err;
+    supabaseFailedAt = Date.now();
+    console.error("[Supabase fallback -> local store]", err instanceof Error ? err.message : err);
+    return localFn();
+  }
 }
 
 function fail(error: { message: string } | null): asserts error is null {
@@ -44,8 +65,19 @@ function fail(error: { message: string } | null): asserts error is null {
 }
 
 /** The panel has no accounts: every panel call carries the shared password, checked here. */
-export function assertTeacher(password: string) {
-  const expected = process.env["TEACHER_PASSWORD"] || (hasSupabaseAdminEnv() ? "" : "14maktab");
+export async function assertTeacher(password: string) {
+  let expected = process.env["TEACHER_PASSWORD"] ?? "";
+  if (!expected) {
+    if (shouldUseSupabase()) {
+      try {
+        const { error } = await supabaseAdmin.from("tests").select("id").limit(1);
+        if (error) throw error;
+      } catch {
+        supabaseFailedAt = Date.now();
+      }
+    }
+    if (!shouldUseSupabase()) expected = "14maktab";
+  }
   if (!expected) throw new UserError("PAROL_YOQ");
   const a = createHash("sha256").update(password).digest();
   const b = createHash("sha256").update(expected).digest();
@@ -62,34 +94,39 @@ function shape(t: TestRow) {
 }
 
 export async function listPublicTests() {
-  let testRows: TestRow[];
-  let notReady: Set<string>;
-  let countMap: Map<string, number>;
-  let rawMaxMap = new Map<string, number>();
-
-  if (hasSupabaseAdminEnv()) {
-    const [tests, missing, qPoints] = await Promise.all([
-      supabaseAdmin.from("tests").select("*").order("grade").order("variant").order("created_at"),
-      supabaseAdmin.from("questions").select("test_id").is("correct", null).limit(1000),
-      supabaseAdmin.from("questions").select("test_id, points").limit(5000),
-    ]);
-    fail(tests.error);
-    fail(missing.error);
-    fail(qPoints.error);
-    testRows = tests.data ?? [];
-    notReady = new Set((missing.data ?? []).map((r) => r.test_id));
-    countMap = new Map<string, number>();
-    for (const r of qPoints.data ?? []) {
-      countMap.set(r.test_id, (countMap.get(r.test_id) ?? 0) + 1);
-      rawMaxMap.set(r.test_id, (rawMaxMap.get(r.test_id) ?? 0) + Number(r.points));
-    }
-  } else {
-    const local = await localListTestsWithStats();
-    testRows = local.tests;
-    notReady = local.notReady;
-    countMap = local.countMap;
-    rawMaxMap = local.rawMaxMap;
-  }
+  const { testRows, notReady, countMap, rawMaxMap } = await runWithDbFallback(
+    async () => {
+      const [tests, missing, qPoints] = await Promise.all([
+        supabaseAdmin.from("tests").select("*").order("grade").order("variant").order("created_at"),
+        supabaseAdmin.from("questions").select("test_id").is("correct", null).limit(1000),
+        supabaseAdmin.from("questions").select("test_id, points").limit(5000),
+      ]);
+      fail(tests.error);
+      fail(missing.error);
+      fail(qPoints.error);
+      const counts = new Map<string, number>();
+      const rawMax = new Map<string, number>();
+      for (const r of qPoints.data ?? []) {
+        counts.set(r.test_id, (counts.get(r.test_id) ?? 0) + 1);
+        rawMax.set(r.test_id, (rawMax.get(r.test_id) ?? 0) + Number(r.points));
+      }
+      return {
+        testRows: tests.data ?? [],
+        notReady: new Set((missing.data ?? []).map((r) => r.test_id)),
+        countMap: counts,
+        rawMaxMap: rawMax,
+      };
+    },
+    async () => {
+      const local = await localListTestsWithStats();
+      return {
+        testRows: local.tests,
+        notReady: local.notReady,
+        countMap: local.countMap,
+        rawMaxMap: local.rawMaxMap,
+      };
+    },
+  );
 
   const maxScores = await getTestMaxScores();
   const now = new Date();
@@ -124,14 +161,14 @@ export async function startAttempt(input: {
   className: string;
   code: string;
 }) {
-  let t: TestRow | null;
-  if (hasSupabaseAdminEnv()) {
-    const { data, error } = await supabaseAdmin.from("tests").select("*").eq("id", input.testId).maybeSingle();
-    fail(error);
-    t = data;
-  } else {
-    t = await localFindTest(input.testId);
-  }
+  const t = await runWithDbFallback(
+    async () => {
+      const { data, error } = await supabaseAdmin.from("tests").select("*").eq("id", input.testId).maybeSingle();
+      fail(error);
+      return data;
+    },
+    () => localFindTest(input.testId),
+  );
   if (!t) throw new UserError("Test topilmadi");
   const status = testStatus(shape(t), new Date());
   if (status === "upcoming") throw new UserError(`Test hali ochilmagan. Ochilish vaqti: ${formatTashkent(t.opens_at)}`);
@@ -139,72 +176,81 @@ export async function startAttempt(input: {
   if (status === "unscheduled") throw new UserError("Bu test uchun vaqt hali belgilanmagan");
   if (!codeMatches(t.access_code, input.code)) throw new UserError("Kirish kodi noto‘g‘ri");
 
-  let qs: { correct: string | null }[];
-  if (hasSupabaseAdminEnv()) {
-    const { data, error: qe } = await supabaseAdmin.from("questions").select("correct").eq("test_id", t.id);
-    fail(qe);
-    qs = data ?? [];
-  } else {
-    qs = await localQuestionsForTest(t.id);
-  }
+  const qs = await runWithDbFallback<{ correct: string | null }[]>(
+    async () => {
+      const { data, error: qe } = await supabaseAdmin.from("questions").select("correct").eq("test_id", t.id);
+      fail(qe);
+      return data ?? [];
+    },
+    () => localQuestionsForTest(t.id),
+  );
   if (!qs.length || qs.some((q) => !q.correct)) {
     throw new UserError("Bu testga javoblar kaliti hali kiritilmagan");
   }
 
   // A real (non-demo) test may be taken once per student; the teacher can delete a result to allow a retake.
   if (t.variant !== "demo") {
-    if (hasSupabaseAdminEnv()) {
-      const { data: prev, error: pe } = await supabaseAdmin
-        .from("attempts")
-        .select("id")
-        .eq("test_id", t.id)
-        .ilike("first_name", input.firstName)
-        .ilike("last_name", input.lastName)
-        .ilike("class_name", input.className)
-        .not("submitted_at", "is", null)
-        .limit(1);
-      fail(pe);
-      if (prev?.length) throw new UserError("Siz bu testni allaqachon topshirgansiz");
-    } else if (await localHasSubmittedAttempt({ ...input, testId: t.id })) {
-      throw new UserError("Siz bu testni allaqachon topshirgansiz");
-    }
+    const alreadySubmitted = await runWithDbFallback(
+      async () => {
+        const { data: prev, error: pe } = await supabaseAdmin
+          .from("attempts")
+          .select("id")
+          .eq("test_id", t.id)
+          .ilike("first_name", input.firstName)
+          .ilike("last_name", input.lastName)
+          .ilike("class_name", input.className)
+          .not("submitted_at", "is", null)
+          .limit(1);
+        fail(pe);
+        return Boolean(prev?.length);
+      },
+      () => localHasSubmittedAttempt({ ...input, testId: t.id }),
+    );
+    if (alreadySubmitted) throw new UserError("Siz bu testni allaqachon topshirgansiz");
   }
 
-  if (hasSupabaseAdminEnv()) {
-    const { data: a, error: ae } = await supabaseAdmin
-      .from("attempts")
-      .insert({
-        test_id: t.id,
-        first_name: input.firstName,
-        last_name: input.lastName,
-        class_name: input.className,
-      })
-      .select("id")
-      .single();
-    fail(ae);
-    return { attemptId: a.id };
-  }
-  const a = await localCreateAttempt({
-    testId: t.id,
-    firstName: input.firstName,
-    lastName: input.lastName,
-    className: input.className,
-  });
-  return { attemptId: a.id };
+  const attempt = await runWithDbFallback(
+    async () => {
+      const { data: a, error: ae } = await supabaseAdmin
+        .from("attempts")
+        .insert({
+          test_id: t.id,
+          first_name: input.firstName,
+          last_name: input.lastName,
+          class_name: input.className,
+        })
+        .select("id")
+        .single();
+      fail(ae);
+      return a;
+    },
+    () =>
+      localCreateAttempt({
+        testId: t.id,
+        firstName: input.firstName,
+        lastName: input.lastName,
+        className: input.className,
+      }),
+  );
+  return { attemptId: attempt.id };
 }
 
 async function loadAttempt(id: string) {
-  if (!hasSupabaseAdminEnv()) return localLoadAttempt(id);
-  const { data: a, error } = await supabaseAdmin.from("attempts").select("*").eq("id", id).maybeSingle();
-  fail(error);
-  if (!a) return null;
-  const [t, q] = await Promise.all([
-    supabaseAdmin.from("tests").select("*").eq("id", a.test_id).single(),
-    supabaseAdmin.from("questions").select("*").eq("test_id", a.test_id).order("number"),
-  ]);
-  fail(t.error);
-  fail(q.error);
-  return { attempt: a, test: t.data, questions: q.data ?? [] };
+  return runWithDbFallback(
+    async () => {
+      const { data: a, error } = await supabaseAdmin.from("attempts").select("*").eq("id", id).maybeSingle();
+      fail(error);
+      if (!a) return null;
+      const [t, q] = await Promise.all([
+        supabaseAdmin.from("tests").select("*").eq("id", a.test_id).single(),
+        supabaseAdmin.from("questions").select("*").eq("test_id", a.test_id).order("number"),
+      ]);
+      fail(t.error);
+      fail(q.error);
+      return { attempt: a, test: t.data, questions: q.data ?? [] };
+    },
+    () => localLoadAttempt(id),
+  );
 }
 
 const deadlineOf = (a: AttemptRow, t: TestRow) =>
@@ -225,20 +271,20 @@ async function finalize(a: AttemptRow, t: TestRow, questions: QuestionRow[], ans
     correct_count: r.correctCount,
     total_count: r.total,
   };
-  let data: AttemptRow | null;
-  if (hasSupabaseAdminEnv()) {
-    const res = await supabaseAdmin
-      .from("attempts")
-      .update(patch)
-      .eq("id", a.id)
-      .is("submitted_at", null)
-      .select("*")
-      .maybeSingle();
-    fail(res.error);
-    data = res.data;
-  } else {
-    data = await localFinalizeAttempt(a.id, patch);
-  }
+  const data = await runWithDbFallback(
+    async () => {
+      const res = await supabaseAdmin
+        .from("attempts")
+        .update(patch)
+        .eq("id", a.id)
+        .is("submitted_at", null)
+        .select("*")
+        .maybeSingle();
+      fail(res.error);
+      return res.data;
+    },
+    () => localFinalizeAttempt(a.id, patch),
+  );
   if (data) {
     await notifyTelegram(
       [
@@ -320,16 +366,17 @@ export async function saveProgress(id: string, answers: Record<string, string>) 
   if (!l || l.attempt.submitted_at) return { ok: false };
   if (Date.now() > deadlineOf(l.attempt, l.test) + GRACE_MS) return { ok: false };
   const cleaned = cleanAnswers(l.questions, answers);
-  if (hasSupabaseAdminEnv()) {
-    const { error } = await supabaseAdmin
-      .from("attempts")
-      .update({ answers: cleaned })
-      .eq("id", id)
-      .is("submitted_at", null);
-    fail(error);
-  } else {
-    await localUpdateAttemptAnswers(id, cleaned);
-  }
+  await runWithDbFallback(
+    async () => {
+      const { error } = await supabaseAdmin
+        .from("attempts")
+        .update({ answers: cleaned })
+        .eq("id", id)
+        .is("submitted_at", null);
+      fail(error);
+    },
+    () => localUpdateAttemptAnswers(id, cleaned),
+  );
   return { ok: true };
 }
 
@@ -348,12 +395,14 @@ export async function submitAttempt(id: string, answers: Record<string, string>)
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 async function getSettingValue(key: string): Promise<unknown> {
-  if (hasSupabaseAdminEnv()) {
-    const { data, error } = await supabaseAdmin.from("app_settings").select("value").eq("key", key).maybeSingle();
-    fail(error);
-    return data?.value;
-  }
-  return localGetSetting(key);
+  return runWithDbFallback(
+    async () => {
+      const { data, error } = await supabaseAdmin.from("app_settings").select("value").eq("key", key).maybeSingle();
+      fail(error);
+      return data?.value;
+    },
+    () => localGetSetting(key),
+  );
 }
 
 export async function getTestMaxScores(): Promise<Record<string, number>> {
@@ -433,27 +482,24 @@ export async function notifyTelegram(text: string): Promise<{ id: string; ok: bo
 // ---------- Panel ----------
 
 export async function teacherOverview() {
-  let testRows: TestRow[];
-  let questionRows: QuestionRow[];
-  let chatIds: string[];
-
-  if (hasSupabaseAdminEnv()) {
-    const [t, q, ids] = await Promise.all([
-      supabaseAdmin.from("tests").select("*").order("grade").order("variant").order("created_at"),
-      supabaseAdmin.from("questions").select("*").order("number").limit(5000),
-      getChatIds(),
-    ]);
-    fail(t.error);
-    fail(q.error);
-    testRows = t.data ?? [];
-    questionRows = q.data ?? [];
-    chatIds = ids;
-  } else {
-    const [local, ids] = await Promise.all([localTeacherOverviewData(), getChatIds()]);
-    testRows = local.tests;
-    questionRows = local.questions;
-    chatIds = ids;
-  }
+  const [{ testRows, questionRows }, chatIds] = await Promise.all([
+    runWithDbFallback(
+      async () => {
+        const [t, q] = await Promise.all([
+          supabaseAdmin.from("tests").select("*").order("grade").order("variant").order("created_at"),
+          supabaseAdmin.from("questions").select("*").order("number").limit(5000),
+        ]);
+        fail(t.error);
+        fail(q.error);
+        return { testRows: t.data ?? [], questionRows: q.data ?? [] };
+      },
+      async () => {
+        const local = await localTeacherOverviewData();
+        return { testRows: local.tests, questionRows: local.questions };
+      },
+    ),
+    getChatIds(),
+  ]);
 
   const [maxScores, botToken] = await Promise.all([getTestMaxScores(), getTelegramBotToken()]);
   const now = new Date();
@@ -491,21 +537,21 @@ export async function teacherOverview() {
 }
 
 export async function listResults(testId: string | null) {
-  let rows: (AttemptRow & { tests: { title: string } | null })[];
-  if (hasSupabaseAdminEnv()) {
-    let query = supabaseAdmin
-      .from("attempts")
-      .select("id, test_id, first_name, last_name, class_name, started_at, submitted_at, score, max_score, correct_count, total_count, tests(title)")
-      .not("submitted_at", "is", null)
-      .order("submitted_at", { ascending: false })
-      .limit(500);
-    if (testId) query = query.eq("test_id", testId);
-    const { data, error } = await query;
-    fail(error);
-    rows = (data ?? []) as unknown as (AttemptRow & { tests: { title: string } | null })[];
-  } else {
-    rows = await localListResults(testId);
-  }
+  const rows = await runWithDbFallback(
+    async () => {
+      let query = supabaseAdmin
+        .from("attempts")
+        .select("id, test_id, first_name, last_name, class_name, started_at, submitted_at, score, max_score, correct_count, total_count, tests(title)")
+        .not("submitted_at", "is", null)
+        .order("submitted_at", { ascending: false })
+        .limit(500);
+      if (testId) query = query.eq("test_id", testId);
+      const { data, error } = await query;
+      fail(error);
+      return (data ?? []) as unknown as (AttemptRow & { tests: { title: string } | null })[];
+    },
+    () => localListResults(testId),
+  );
   return rows.map((a) => ({
     id: a.id,
     name: `${a.last_name} ${a.first_name}`,

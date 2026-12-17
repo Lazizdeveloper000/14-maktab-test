@@ -15,7 +15,7 @@ type Result<T> = { data: T; error: null } | { data: null; error: string };
 // Every panel call checks the password first; expected problems return as { error }.
 async function guarded<T>(password: string, fn: () => Promise<T>): Promise<Result<T>> {
   try {
-    assertTeacher(password);
+    await assertTeacher(password);
     return { data: await fn(), error: null };
   } catch (e) {
     if (e instanceof UserError) return { data: null, error: e.message };
