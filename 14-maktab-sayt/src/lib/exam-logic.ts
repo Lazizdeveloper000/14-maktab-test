@@ -32,22 +32,33 @@ export function codeMatches(expected: string | null, given: string): boolean {
 export function scoreAnswers(
   questions: { id: string; points: number; correct: string | null }[],
   answers: Record<string, string>,
+  targetMax?: number | null,
 ) {
-  let score = 0;
-  let max = 0;
+  let rawScore = 0;
+  let rawMax = 0;
   let correctCount = 0;
   const marks: boolean[] = [];
   for (const q of questions) {
-    max += Number(q.points);
+    rawMax += Number(q.points);
     const ok = !!q.correct && answers[q.id] === q.correct;
     if (ok) {
-      score += Number(q.points);
+      rawScore += Number(q.points);
       correctCount += 1;
     }
     marks.push(ok);
   }
   const round = (n: number) => Math.round(n * 10) / 10;
-  return { score: round(score), max: round(max), correctCount, total: questions.length, marks };
+  const useTarget = typeof targetMax === "number" && Number.isFinite(targetMax) && targetMax > 0 && rawMax > 0;
+  const max = useTarget ? round(targetMax) : round(rawMax);
+  const score = useTarget ? round((rawScore / rawMax) * targetMax) : round(rawScore);
+  return {
+    score,
+    max,
+    correctCount,
+    wrongCount: questions.length - correctCount,
+    total: questions.length,
+    marks,
+  };
 }
 
 export function percent(score: number, max: number): number {

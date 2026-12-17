@@ -45,10 +45,18 @@ describe("scoring", () => {
     ];
     const all: Record<string, string> = {};
     for (const q of qs) all[q.id] = q.correct;
-    expect(scoreAnswers(qs, all)).toMatchObject({ score: 40, max: 40, correctCount: 15 });
+    expect(scoreAnswers(qs, all)).toMatchObject({ score: 40, max: 40, correctCount: 15, wrongCount: 0 });
     expect(scoreAnswers(qs, { b0: "A", q0: "B", m0: "C", m1: "D" })).toMatchObject({
       score: 9.4,
       correctCount: 3,
+      wrongCount: 12,
+    });
+    expect(scoreAnswers(qs, all, 50)).toMatchObject({ score: 50, max: 50, correctCount: 15, wrongCount: 0 });
+    expect(scoreAnswers(qs, { b0: "A", q0: "B", m0: "C", m1: "D" }, 50)).toMatchObject({
+      score: 11.8,
+      max: 50,
+      correctCount: 3,
+      wrongCount: 12,
     });
   });
 });

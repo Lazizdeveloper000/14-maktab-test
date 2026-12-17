@@ -44,6 +44,7 @@ export const panelSaveTest = createServerFn({ method: "POST" })
           variant: z.enum(["demo", "original"]),
           title: z.string().trim().min(2).max(120),
           durationMinutes: z.number().int().min(1).max(300),
+          maxScore: z.number().min(1).max(1000).nullable().optional(),
           alwaysOpen: z.boolean(),
           opensAt: iso,
           closesAt: iso,
@@ -131,6 +132,10 @@ export const panelSaveChatIds = createServerFn({ method: "POST" })
     z.object({ pw, ids: z.array(z.string().trim().regex(/^(-?\d{4,20})?$/)).length(4) }).parse(d),
   )
   .handler(async ({ data }) => guarded(data.pw, () => t.saveChatIds(data.ids)));
+
+export const panelSaveBotToken = createServerFn({ method: "POST" })
+  .inputValidator((d) => z.object({ pw, token: z.string().trim().max(200) }).parse(d))
+  .handler(async ({ data }) => guarded(data.pw, () => t.saveBotToken(data.token)));
 
 export const panelTestTelegram = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ pw }).parse(d))

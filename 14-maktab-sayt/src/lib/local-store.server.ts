@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { Database } from "@/integrations/supabase/types";
 
@@ -14,10 +15,14 @@ type LocalDb = {
   app_settings: Record<string, unknown>;
 };
 
-const DATA_DIR = path.resolve(process.cwd(), ".local-data");
-const DB_FILE = path.join(DATA_DIR, "db.json");
-const IMAGES_DIR = path.join(DATA_DIR, "images");
+const DATA_DIR = process.env["VERCEL"]
+  ? path.join(os.tmpdir(), "14-maktab-local-data")
+  : path.resolve(process.cwd(), ".local-data");
+const FALLBACK_DIR = path.join(os.tmpdir(), "14-maktab-local-data");
 
+let activeDir: string | null = null;
+let memoryDb: LocalDb | null = null;
+const memoryImages = new Map<string, Buffer>();
 let writeQueue = Promise.resolve();
 
 function createSeedDb(): LocalDb {
@@ -197,33 +202,66 @@ function createSeedDb(): LocalDb {
     attempts: [],
     app_settings: {
       telegram_chat_ids: [],
+      test_max_scores: {
+        [mathTestId]: 50,
+        [infoTestId]: 40,
+      },
     },
   };
 }
 
+async function resolveWritableDir(): Promise<string | null> {
+  if (activeDir) return activeDir;
+  for (const dir of [DATA_DIR, FALLBACK_DIR]) {
+    try {
+      await mkdir(dir, { recursive: true });
+      activeDir = dir;
+      return dir;
+    } catch {
+      /* try fallback directory */
+    }
+  }
+  return null;
+}
+
 async function readDb(): Promise<LocalDb> {
-  await mkdir(DATA_DIR, { recursive: true });
+  const dir = await resolveWritableDir();
+  if (!dir) {
+    if (!memoryDb) memoryDb = createSeedDb();
+    return memoryDb;
+  }
+  const dbFile = path.join(dir, "db.json");
   try {
-    const raw = await readFile(DB_FILE, "utf8");
+    const raw = await readFile(dbFile, "utf8");
     const parsed = JSON.parse(raw) as Partial<LocalDb>;
-    return {
+    const loaded: LocalDb = {
       tests: Array.isArray(parsed.tests) ? parsed.tests : [],
       questions: Array.isArray(parsed.questions) ? parsed.questions : [],
       attempts: Array.isArray(parsed.attempts) ? parsed.attempts : [],
       app_settings: parsed.app_settings && typeof parsed.app_settings === "object" ? parsed.app_settings : {},
     };
+    memoryDb = loaded;
+    return loaded;
   } catch {
-    const seed = createSeedDb();
+    const seed = memoryDb ?? createSeedDb();
+    memoryDb = seed;
     await persistDb(seed);
     return seed;
   }
 }
 
 async function persistDb(db: LocalDb): Promise<void> {
-  await mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${DB_FILE}.${randomUUID()}.tmp`;
-  await writeFile(tmp, JSON.stringify(db, null, 2), "utf8");
-  await rename(tmp, DB_FILE);
+  memoryDb = db;
+  const dir = await resolveWritableDir();
+  if (!dir) return;
+  try {
+    const dbFile = path.join(dir, "db.json");
+    const tmp = `${dbFile}.${randomUUID()}.tmp`;
+    await writeFile(tmp, JSON.stringify(db, null, 2), "utf8");
+    await rename(tmp, dbFile);
+  } catch {
+    /* keep in-memory copy if disk is read-only */
+  }
 }
 
 function mutateDb<T>(fn: (db: LocalDb) => Promise<T> | T): Promise<T> {
@@ -250,8 +288,12 @@ export async function localListTestsWithStats() {
   const db = await readDb();
   const notReady = new Set(db.questions.filter((q) => !q.correct).map((q) => q.test_id));
   const countMap = new Map<string, number>();
-  for (const q of db.questions) countMap.set(q.test_id, (countMap.get(q.test_id) ?? 0) + 1);
-  return { tests: sortTests(db.tests), notReady, countMap };
+  const rawMaxMap = new Map<string, number>();
+  for (const q of db.questions) {
+    countMap.set(q.test_id, (countMap.get(q.test_id) ?? 0) + 1);
+    rawMaxMap.set(q.test_id, (rawMaxMap.get(q.test_id) ?? 0) + Number(q.points));
+  }
+  return { tests: sortTests(db.tests), notReady, countMap, rawMaxMap };
 }
 
 export async function localFindTest(testId: string) {
@@ -459,13 +501,25 @@ export async function localDeleteResult(id: string) {
 }
 
 export async function localSaveImage(name: string, bytes: Buffer) {
-  await mkdir(IMAGES_DIR, { recursive: true });
-  await writeFile(path.join(IMAGES_DIR, name), bytes);
+  memoryImages.set(name, bytes);
+  const dir = await resolveWritableDir();
+  if (!dir) return;
+  try {
+    const imgDir = path.join(dir, "images");
+    await mkdir(imgDir, { recursive: true });
+    await writeFile(path.join(imgDir, name), bytes);
+  } catch {
+    /* keep in-memory copy if disk is read-only */
+  }
 }
 
 export async function localReadImage(name: string): Promise<Buffer | null> {
+  const mem = memoryImages.get(name);
+  if (mem) return mem;
+  const dir = await resolveWritableDir();
+  if (!dir) return null;
   try {
-    return await readFile(path.join(IMAGES_DIR, name));
+    return await readFile(path.join(dir, "images", name));
   } catch {
     return null;
   }

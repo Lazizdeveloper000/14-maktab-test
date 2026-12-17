@@ -65,32 +65,38 @@ export async function listPublicTests() {
   let testRows: TestRow[];
   let notReady: Set<string>;
   let countMap: Map<string, number>;
+  let rawMaxMap = new Map<string, number>();
 
   if (hasSupabaseAdminEnv()) {
-    const [tests, missing, counts] = await Promise.all([
+    const [tests, missing, qPoints] = await Promise.all([
       supabaseAdmin.from("tests").select("*").order("grade").order("variant").order("created_at"),
       supabaseAdmin.from("questions").select("test_id").is("correct", null).limit(1000),
-      supabaseAdmin.from("tests").select("id, questions(count)"),
+      supabaseAdmin.from("questions").select("test_id, points").limit(5000),
     ]);
     fail(tests.error);
     fail(missing.error);
-    fail(counts.error);
+    fail(qPoints.error);
     testRows = tests.data ?? [];
     notReady = new Set((missing.data ?? []).map((r) => r.test_id));
     countMap = new Map<string, number>();
-    for (const r of (counts.data ?? []) as unknown as { id: string; questions: { count: number }[] }[]) {
-      countMap.set(r.id, r.questions[0]?.count ?? 0);
+    for (const r of qPoints.data ?? []) {
+      countMap.set(r.test_id, (countMap.get(r.test_id) ?? 0) + 1);
+      rawMaxMap.set(r.test_id, (rawMaxMap.get(r.test_id) ?? 0) + Number(r.points));
     }
   } else {
     const local = await localListTestsWithStats();
     testRows = local.tests;
     notReady = local.notReady;
     countMap = local.countMap;
+    rawMaxMap = local.rawMaxMap;
   }
 
+  const maxScores = await getTestMaxScores();
   const now = new Date();
   return testRows.map((t) => {
     const questionCount = countMap.get(t.id) ?? 0;
+    const rawMax = Math.round((rawMaxMap.get(t.id) ?? 0) * 10) / 10;
+    const customMax = maxScores[t.id] ?? null;
     return {
       id: t.id,
       grade: t.grade,
@@ -104,6 +110,7 @@ export async function listPublicTests() {
       alwaysOpen: t.always_open,
       needsCode: !!t.access_code?.trim(),
       questionCount,
+      maxScore: customMax ?? (rawMax > 0 ? rawMax : null),
       ready: questionCount > 0 && !notReady.has(t.id),
       status: testStatus(shape(t), now),
     };
@@ -204,9 +211,11 @@ const deadlineOf = (a: AttemptRow, t: TestRow) =>
   new Date(a.started_at).getTime() + t.duration_minutes * 60 * 1000;
 
 async function finalize(a: AttemptRow, t: TestRow, questions: QuestionRow[], answers: Record<string, string>) {
+  const targetMax = await getTestMaxScore(t.id);
   const r = scoreAnswers(
     questions.map((q) => ({ id: q.id, points: Number(q.points), correct: q.correct })),
     answers,
+    targetMax,
   );
   const patch = {
     answers,
@@ -237,8 +246,9 @@ async function finalize(a: AttemptRow, t: TestRow, questions: QuestionRow[], ans
         `👤 ${esc(a.last_name)} ${esc(a.first_name)}`,
         `🏫 ${esc(a.class_name)} sinf`,
         `📚 ${esc(t.title)}`,
-        `✅ Ball: <b>${r.score} / ${r.max}</b> (${percent(r.score, r.max)}%)`,
-        `🎯 To‘g‘ri javoblar: ${r.correctCount} / ${r.total}`,
+        `✅ To‘g‘ri javoblar: <b>${r.correctCount} ta</b>`,
+        `❌ Noto‘g‘ri javoblar: <b>${r.wrongCount} ta</b>`,
+        `🏆 Yakuniy ball: <b>${r.score} / ${r.max}</b> (${percent(r.score, r.max)}%)`,
         `🕒 ${formatTashkent(new Date().toISOString())}`,
       ].join("\n"),
     );
@@ -337,21 +347,54 @@ export async function submitAttempt(id: string, answers: Record<string, string>)
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export async function getChatIds(): Promise<string[]> {
+async function getSettingValue(key: string): Promise<unknown> {
   if (hasSupabaseAdminEnv()) {
-    const { data, error } = await supabaseAdmin.from("app_settings").select("value").eq("key", "telegram_chat_ids").maybeSingle();
+    const { data, error } = await supabaseAdmin.from("app_settings").select("value").eq("key", key).maybeSingle();
     fail(error);
-    const ids = data ? asStrings(data.value) : [];
-    return [0, 1, 2, 3].map((i) => ids[i] ?? "");
+    return data?.value;
   }
-  const value = await localGetSetting("telegram_chat_ids");
+  return localGetSetting(key);
+}
+
+export async function getTestMaxScores(): Promise<Record<string, number>> {
+  try {
+    const raw = await getSettingValue("test_max_scores");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function getTestMaxScore(testId: string): Promise<number | null> {
+  const map = await getTestMaxScores();
+  return map[testId] ?? null;
+}
+
+export async function getTelegramBotToken(): Promise<string> {
+  const envToken = process.env["TELEGRAM_BOT_TOKEN"]?.trim();
+  if (envToken) return envToken;
+  try {
+    const raw = await getSettingValue("telegram_bot_token");
+    return typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+export async function getChatIds(): Promise<string[]> {
+  const value = await getSettingValue("telegram_chat_ids");
   const ids = asStrings(value as Json);
   return [0, 1, 2, 3].map((i) => ids[i] ?? "");
 }
 
 /** Sends to every saved chat. Never throws: a Telegram problem must not lose a student's result. */
 export async function notifyTelegram(text: string): Promise<{ id: string; ok: boolean; error?: string }[]> {
-  const token = process.env["TELEGRAM_BOT_TOKEN"];
+  const token = await getTelegramBotToken();
   if (!token) return [{ id: "", ok: false, error: "Bot tokeni saqlanmagan" }];
   let ids: string[] = [];
   try {
@@ -412,10 +455,11 @@ export async function teacherOverview() {
     chatIds = ids;
   }
 
+  const [maxScores, botToken] = await Promise.all([getTestMaxScores(), getTelegramBotToken()]);
   const now = new Date();
   return {
     chatIds,
-    botReady: !!process.env["TELEGRAM_BOT_TOKEN"],
+    botReady: Boolean(botToken),
     tests: testRows.map((x) => ({
       id: x.id,
       grade: x.grade,
@@ -424,6 +468,7 @@ export async function teacherOverview() {
       variant: x.variant,
       title: x.title,
       durationMinutes: x.duration_minutes,
+      maxScore: maxScores[x.id] ?? null,
       alwaysOpen: x.always_open,
       opensAt: x.opens_at,
       closesAt: x.closes_at,

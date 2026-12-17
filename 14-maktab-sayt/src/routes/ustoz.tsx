@@ -24,6 +24,7 @@ import {
   panelImport,
   panelOverview,
   panelResults,
+  panelSaveBotToken,
   panelSaveChatIds,
   panelSaveKey,
   panelSaveQuestion,
@@ -207,6 +208,7 @@ const blankTest = (grade: number) => ({
   variant: "original" as "demo" | "original",
   title: `${grade}-sinf Informatika — CHSB`,
   durationMinutes: 40,
+  maxScore: 40 as number | null,
   alwaysOpen: false,
   opensAt: null as string | null,
   closesAt: null as string | null,
@@ -263,6 +265,7 @@ function Tests({ data, pw, onLogout }: { data: Overview; pw: string; onLogout: (
                     {t.alwaysOpen ? "Doim ochiq" : STATUS[t.status]}
                   </span>
                   <span className="rounded-full bg-secondary px-2.5 py-0.5">{t.questions.length} ta savol</span>
+                  {t.maxScore && <span className="rounded-full bg-primary-soft px-2.5 py-0.5 text-primary">Max: {t.maxScore} ball</span>}
                   {missing > 0 && <span className="rounded-full bg-destructive/10 px-2.5 py-0.5 text-destructive">Javoblar kaliti: {missing} ta yetishmaydi</span>}
                   {t.accessCode && <span className="rounded-full bg-gold/30 px-2.5 py-0.5 text-gold-foreground">Kod: {t.accessCode}</span>}
                 </span>
@@ -297,6 +300,7 @@ function TestForm(props: { pw: string; onLogout: () => void; initial: Omit<Retur
     kind: initial.kind as "BSB" | "CHSB",
     variant: initial.variant as "demo" | "original",
     durationMinutes: initial.durationMinutes,
+    maxScore: initial.maxScore !== null && initial.maxScore !== undefined ? String(initial.maxScore) : "",
     alwaysOpen: initial.alwaysOpen,
     opens: toTashkentInput(initial.opensAt),
     closes: toTashkentInput(initial.closesAt),
@@ -308,6 +312,11 @@ function TestForm(props: { pw: string; onLogout: () => void; initial: Omit<Retur
   const save = async (over: Partial<typeof f> = {}, okText = "Saqlandi") => {
     const v = { ...f, ...over };
     setF(v);
+    const parsedMax = v.maxScore.trim() ? Number(v.maxScore) : null;
+    if (parsedMax !== null && (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 1000)) {
+      toast.error("Maksimal ball 1 dan 1000 gacha bo‘lishi kerak");
+      return;
+    }
     setBusy(true);
     const r = await run(
       () =>
@@ -322,6 +331,7 @@ function TestForm(props: { pw: string; onLogout: () => void; initial: Omit<Retur
               variant: v.variant,
               title: v.title,
               durationMinutes: v.durationMinutes,
+              maxScore: parsedMax,
               alwaysOpen: v.alwaysOpen,
               opensAt: fromTashkentInput(v.opens),
               closesAt: fromTashkentInput(v.closes),
@@ -373,12 +383,37 @@ function TestForm(props: { pw: string; onLogout: () => void; initial: Omit<Retur
           <input type="number" min={1} max={300} className="field" value={f.durationMinutes} onChange={(e) => set("durationMinutes", Number(e.target.value))} />
         </Field>
         <Field label="Turi">
-          <select className="field" value={f.kind} onChange={(e) => set("kind", e.target.value as "BSB" | "CHSB")}>
+          <select
+            className="field"
+            value={f.kind}
+            onChange={(e) => {
+              const nextKind = e.target.value as "BSB" | "CHSB";
+              setF((p) => ({
+                ...p,
+                kind: nextKind,
+                ...(!initial.id && (p.maxScore === "" || p.maxScore === "40" || p.maxScore === "50")
+                  ? { maxScore: nextKind === "BSB" ? "50" : "40" }
+                  : {}),
+              }));
+            }}
+          >
             <option value="BSB">BSB</option>
             <option value="CHSB">CHSB</option>
           </select>
         </Field>
-        <Field label="Ko‘rinishi">
+        <Field label="Maksimal ball (masalan: BSB 50)">
+          <input
+            type="number"
+            min={1}
+            max={1000}
+            step="any"
+            className="field"
+            value={f.maxScore}
+            onChange={(e) => set("maxScore", e.target.value)}
+            placeholder="Avtomatik (savollar yig‘indisi)"
+          />
+        </Field>
+        <Field label="Ko‘rinishi" className="sm:col-span-2">
           <select className="field" value={f.variant} onChange={(e) => set("variant", e.target.value as "demo" | "original")}>
             <option value="original">Asosiy test (1 marta topshiriladi)</option>
             <option value="demo">Demo — mashq (qayta yechsa bo‘ladi)</option>
@@ -811,17 +846,45 @@ function Results({ tests, pw, onLogout }: { tests: PTest[]; pw: string; onLogout
 function Telegram({ data, pw, onLogout }: { data: Overview; pw: string; onLogout: () => void }) {
   const run = useRun(pw, onLogout);
   const saveFn = useServerFn(panelSaveChatIds);
+  const saveTokenFn = useServerFn(panelSaveBotToken);
   const testFn = useServerFn(panelTestTelegram);
   const [ids, setIds] = useState(data.chatIds);
+  const [token, setToken] = useState("");
   const labels = ["1-ID (o‘zingiz)", "2-ID (ustoz)", "3-ID", "4-ID"];
   return (
     <div className="card-soft grid gap-4 p-5">
       <div>
-        <h3 className="text-lg font-black">Natijalar boradigan Telegram ID lar</h3>
+        <h3 className="text-lg font-black">Telegram bot va ID lar</h3>
         <p className="text-sm font-semibold text-muted-foreground">
-          Har bir o‘quvchi testni tugatganda natija shu ID larga botdan keladi. ID egasi avval botga kirib <b>/start</b> bosgan bo‘lishi shart. O‘z ID raqamini Telegramdagi <b>@userinfobot</b> orqali bilish mumkin.
+          Har bir o‘quvchi testni tugatganda natija (to‘g‘ri/noto‘g‘ri soni va balli) shu ID larga botdan keladi. ID egasi avval botga kirib <b>/start</b> bosgan bo‘lishi shart. O‘z ID raqamini Telegramdagi <b>@userinfobot</b> orqali bilish mumkin.
         </p>
-        {!data.botReady && <p className="mt-2 rounded-xl bg-destructive/10 p-3 text-sm font-bold text-destructive">Bot tokeni saqlanmagan — xabarlar yuborilmaydi.</p>}
+        {data.botReady ? (
+          <p className="mt-2 rounded-xl bg-success-soft p-3 text-sm font-bold text-success">Bot tokeni ulangan — natijalar yuboriladi.</p>
+        ) : (
+          <p className="mt-2 rounded-xl bg-destructive/10 p-3 text-sm font-bold text-destructive">Bot tokeni saqlanmagan — quyiga @BotFather tokenini kiriting.</p>
+        )}
+      </div>
+      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+        <Field label="Telegram bot tokeni (@BotFather dan)">
+          <input
+            type="password"
+            className="field"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder={data.botReady ? "Yangi token bilan almashtirish (ixtiyoriy)" : "123456789:ABCdef..."}
+          />
+        </Field>
+        <button
+          type="button"
+          className="btn-ghost py-2.5"
+          disabled={!token.trim()}
+          onClick={async () => {
+            const ok = await run(() => saveTokenFn({ data: { pw, token } }), "Bot tokeni saqlandi");
+            if (ok) setToken("");
+          }}
+        >
+          <Save className="h-4 w-4" /> Tokenni saqlash
+        </button>
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         {labels.map((l, i) => (
@@ -832,7 +895,7 @@ function Telegram({ data, pw, onLogout }: { data: Overview; pw: string; onLogout
       </div>
       <div className="flex flex-wrap gap-2">
         <button type="button" className="btn-primary py-2 text-sm" onClick={() => void run(() => saveFn({ data: { pw, ids } }), "ID lar saqlandi")}>
-          <Save className="h-4 w-4" /> Saqlash
+          <Save className="h-4 w-4" /> ID larni saqlash
         </button>
         <button
           type="button"

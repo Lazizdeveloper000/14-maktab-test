@@ -318,6 +318,7 @@ function TestsSection(props: { tests: TestItem[]; grade: number; setGrade: (g: n
               <ul className="mt-3 grid gap-1 text-sm font-semibold text-primary-foreground/90">
                 <li className="flex items-center gap-2">
                   <ListChecks className="h-4 w-4 shrink-0" /> {t.questionCount} ta savol · {t.subject}
+                  {t.maxScore ? ` · ${t.maxScore} ball` : ""}
                 </li>
                 <li className="flex items-center gap-2">
                   <Clock className="h-4 w-4 shrink-0" /> {t.durationMinutes} daqiqa

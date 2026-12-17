@@ -230,9 +230,14 @@ function Result({ a }: { a: Extract<Attempt, { state: "done" }> }) {
         <p className="mt-1 text-xl font-extrabold text-gold">{pct}%</p>
       </div>
       <div className="p-6">
-        <p className="text-center text-lg font-extrabold">
-          To‘g‘ri javoblar: {a.correctCount} / {a.total}
-        </p>
+        <div className="flex flex-wrap justify-center gap-3 text-base font-extrabold">
+          <span className="rounded-xl bg-success-soft px-3.5 py-1.5 text-success">
+            To‘g‘ri: {a.correctCount} ta
+          </span>
+          <span className="rounded-xl bg-destructive/10 px-3.5 py-1.5 text-destructive">
+            Noto‘g‘ri: {Math.max(0, a.total - a.correctCount)} ta
+          </span>
+        </div>
         <div className="mt-4 flex flex-wrap justify-center gap-2">
           {a.marks.map((m) => (
             <span

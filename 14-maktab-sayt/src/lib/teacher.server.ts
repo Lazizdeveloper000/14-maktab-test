@@ -1,4 +1,5 @@
-import { db, fail, hasSupabaseAdminEnv, IMAGE_BUCKET, UserError } from "./exam.server";
+import { db, fail, getTestMaxScores, hasSupabaseAdminEnv, IMAGE_BUCKET, UserError } from "./exam.server";
+import type { Json } from "@/integrations/supabase/types";
 import { LEVEL_POINTS, type Level, type ParsedQuestion, type QuestionOption } from "./exam-logic";
 import {
   localDeleteQuestion,
@@ -20,11 +21,32 @@ export type TestInput = {
   variant: string;
   title: string;
   durationMinutes: number;
+  maxScore?: number | null | undefined;
   alwaysOpen: boolean;
   opensAt: string | null;
   closesAt: string | null;
   accessCode: string;
 };
+
+async function setSettingValue(key: string, value: NonNullable<Json>) {
+  if (!hasSupabaseAdminEnv()) return localSetSetting(key, value);
+  const { error } = await db
+    .from("app_settings")
+    .upsert({ key, value, updated_at: new Date().toISOString() });
+  fail(error);
+}
+
+async function setTestMaxScore(testId: string, maxScore: number | null | undefined) {
+  if (maxScore === undefined) return;
+  const map = await getTestMaxScores();
+  if (maxScore === null) {
+    if (!(testId in map)) return;
+    delete map[testId];
+  } else {
+    map[testId] = Math.round(maxScore * 10) / 10;
+  }
+  await setSettingValue("test_max_scores", map);
+}
 
 export async function saveTest(t: TestInput) {
   const row = {
@@ -42,21 +64,31 @@ export async function saveTest(t: TestInput) {
   if (t.opensAt && t.closesAt && new Date(t.closesAt) <= new Date(t.opensAt)) {
     throw new UserError("Yopilish vaqti ochilish vaqtidan keyin bo‘lishi kerak");
   }
-  if (!hasSupabaseAdminEnv()) return localSaveTest(t.id, row);
+  if (!hasSupabaseAdminEnv()) {
+    const res = await localSaveTest(t.id, row);
+    await setTestMaxScore(res.id, t.maxScore);
+    return res;
+  }
   if (t.id) {
     const { error } = await db.from("tests").update(row).eq("id", t.id);
     fail(error);
+    await setTestMaxScore(t.id, t.maxScore);
     return { id: t.id };
   }
   const { data, error } = await db.from("tests").insert(row).select("id").single();
   fail(error);
+  await setTestMaxScore(data.id, t.maxScore);
   return { id: data.id };
 }
 
 export async function deleteTest(id: string) {
-  if (!hasSupabaseAdminEnv()) return localDeleteTest(id);
-  const { error } = await db.from("tests").delete().eq("id", id);
-  fail(error);
+  if (!hasSupabaseAdminEnv()) {
+    await localDeleteTest(id);
+  } else {
+    const { error } = await db.from("tests").delete().eq("id", id);
+    fail(error);
+  }
+  await setTestMaxScore(id, null);
 }
 
 export async function saveAnswerKey(testId: string, key: Record<string, string>) {
@@ -147,9 +179,9 @@ export async function deleteResult(id: string) {
 }
 
 export async function saveChatIds(ids: string[]) {
-  if (!hasSupabaseAdminEnv()) return localSetSetting("telegram_chat_ids", ids);
-  const { error } = await db
-    .from("app_settings")
-    .upsert({ key: "telegram_chat_ids", value: ids, updated_at: new Date().toISOString() });
-  fail(error);
+  await setSettingValue("telegram_chat_ids", ids);
+}
+
+export async function saveBotToken(token: string) {
+  await setSettingValue("telegram_bot_token", token.trim());
 }
