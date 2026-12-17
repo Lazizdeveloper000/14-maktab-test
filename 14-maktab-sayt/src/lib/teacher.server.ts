@@ -1,5 +1,16 @@
-import { db, fail, IMAGE_BUCKET, UserError } from "./exam.server";
+import { db, fail, hasSupabaseAdminEnv, IMAGE_BUCKET, UserError } from "./exam.server";
 import { LEVEL_POINTS, type Level, type ParsedQuestion, type QuestionOption } from "./exam-logic";
+import {
+  localDeleteQuestion,
+  localDeleteResult,
+  localDeleteTest,
+  localImportQuestions,
+  localSaveAnswerKey,
+  localSaveImage,
+  localSaveQuestion,
+  localSaveTest,
+  localSetSetting,
+} from "./local-store.server";
 
 export type TestInput = {
   id?: string | undefined;
@@ -31,6 +42,7 @@ export async function saveTest(t: TestInput) {
   if (t.opensAt && t.closesAt && new Date(t.closesAt) <= new Date(t.opensAt)) {
     throw new UserError("Yopilish vaqti ochilish vaqtidan keyin bo‘lishi kerak");
   }
+  if (!hasSupabaseAdminEnv()) return localSaveTest(t.id, row);
   if (t.id) {
     const { error } = await db.from("tests").update(row).eq("id", t.id);
     fail(error);
@@ -42,11 +54,13 @@ export async function saveTest(t: TestInput) {
 }
 
 export async function deleteTest(id: string) {
+  if (!hasSupabaseAdminEnv()) return localDeleteTest(id);
   const { error } = await db.from("tests").delete().eq("id", id);
   fail(error);
 }
 
 export async function saveAnswerKey(testId: string, key: Record<string, string>) {
+  if (!hasSupabaseAdminEnv()) return localSaveAnswerKey(testId, key);
   for (const [id, correct] of Object.entries(key)) {
     const { error } = await db.from("questions").update({ correct: correct || null }).eq("id", id).eq("test_id", testId);
     fail(error);
@@ -75,6 +89,7 @@ export async function saveQuestion(q: QuestionInput) {
     images: q.images,
     correct: q.correct || null,
   };
+  if (!hasSupabaseAdminEnv()) return localSaveQuestion(q.id, row);
   if (q.id) {
     const { error } = await db.from("questions").update(row).eq("id", q.id);
     fail(error);
@@ -85,33 +100,39 @@ export async function saveQuestion(q: QuestionInput) {
 }
 
 export async function deleteQuestion(id: string) {
+  if (!hasSupabaseAdminEnv()) return localDeleteQuestion(id);
   const { error } = await db.from("questions").delete().eq("id", id);
   fail(error);
 }
 
 export async function importQuestions(testId: string, items: ParsedQuestion[], replace: boolean) {
+  const rows = items.map((q) => ({
+    test_id: testId,
+    number: q.number,
+    level: q.level,
+    points: LEVEL_POINTS[q.level],
+    text: q.text,
+    options: q.options,
+    correct: q.correct,
+  }));
+  if (!hasSupabaseAdminEnv()) return localImportQuestions(testId, rows, replace);
   if (replace) {
     const { error } = await db.from("questions").delete().eq("test_id", testId);
     fail(error);
   }
-  const { error } = await db.from("questions").insert(
-    items.map((q) => ({
-      test_id: testId,
-      number: q.number,
-      level: q.level,
-      points: LEVEL_POINTS[q.level],
-      text: q.text,
-      options: q.options,
-      correct: q.correct,
-    })),
-  );
+  const { error } = await db.from("questions").insert(rows);
   fail(error);
 }
 
 export async function uploadImage(contentType: string, base64: string) {
   const ext = contentType.split("/")[1]?.replace(/[^a-z0-9]/g, "") || "png";
   const name = `${crypto.randomUUID()}.${ext}`;
-  const { error } = await db.storage.from(IMAGE_BUCKET).upload(name, Buffer.from(base64, "base64"), { contentType });
+  const bytes = Buffer.from(base64, "base64");
+  if (!hasSupabaseAdminEnv()) {
+    await localSaveImage(name, bytes);
+    return { url: `/api/qimg/${name}` };
+  }
+  const { error } = await db.storage.from(IMAGE_BUCKET).upload(name, bytes, { contentType });
   if (error) {
     console.error("Image upload failed:", error.message);
     throw new UserError("Rasmni yuklab bo‘lmadi");
@@ -120,11 +141,13 @@ export async function uploadImage(contentType: string, base64: string) {
 }
 
 export async function deleteResult(id: string) {
+  if (!hasSupabaseAdminEnv()) return localDeleteResult(id);
   const { error } = await db.from("attempts").delete().eq("id", id);
   fail(error);
 }
 
 export async function saveChatIds(ids: string[]) {
+  if (!hasSupabaseAdminEnv()) return localSetSetting("telegram_chat_ids", ids);
   const { error } = await db
     .from("app_settings")
     .upsert({ key: "telegram_chat_ids", value: ids, updated_at: new Date().toISOString() });

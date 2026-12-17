@@ -117,6 +117,9 @@ function Index() {
           width={1792}
           height={1008}
           fetchPriority="high"
+          onError={(e) => {
+            e.currentTarget.style.display = "none";
+          }}
           className="absolute inset-0 -z-10 h-full w-full object-cover object-right"
         />
         <div className="absolute inset-0 -z-10 bg-linear-to-r from-navy via-navy/80 to-transparent sm:via-navy/50" />
