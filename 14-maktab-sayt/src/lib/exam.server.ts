@@ -76,7 +76,7 @@ export async function assertTeacher(password: string) {
         supabaseFailedAt = Date.now();
       }
     }
-    if (!shouldUseSupabase()) expected = "14maktab";
+    if (!shouldUseSupabase()) expected = "dilshod141985";
   }
   if (!expected) throw new UserError("PAROL_YOQ");
   const a = createHash("sha256").update(password).digest();
