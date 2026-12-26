@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import type { Database, Json } from "@/integrations/supabase/types";
 import {
+  buildQaydnomaReport,
   codeMatches,
   formatTashkent,
   percent,
@@ -34,8 +35,28 @@ export class UserError extends Error {}
 
 const SUPABASE_COOLDOWN_MS = 60_000;
 let supabaseFailedAt = 0;
+let lastSupabaseError: string | null = null;
+
+function cleanEnvValue(value: string | undefined): string {
+  if (!value) return "";
+  let v = value.trim();
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+
+function normalizeSupabaseEnv() {
+  const rawUrl = cleanEnvValue(process.env["SUPABASE_URL"]) || cleanEnvValue(process.env["VITE_SUPABASE_URL"]);
+  const rawKey = cleanEnvValue(process.env["SUPABASE_SERVICE_ROLE_KEY"]);
+  if (rawUrl) process.env["SUPABASE_URL"] = rawUrl.replace(/\/+$/, "");
+  if (rawKey) process.env["SUPABASE_SERVICE_ROLE_KEY"] = rawKey;
+}
+
+normalizeSupabaseEnv();
 
 export function hasSupabaseAdminEnv(): boolean {
+  normalizeSupabaseEnv();
   return Boolean(process.env["SUPABASE_URL"]?.trim() && process.env["SUPABASE_SERVICE_ROLE_KEY"]?.trim());
 }
 
@@ -48,11 +69,15 @@ export function shouldUseSupabase(): boolean {
 export async function runWithDbFallback<T>(supabaseFn: () => Promise<T>, localFn: () => Promise<T>): Promise<T> {
   if (!shouldUseSupabase()) return localFn();
   try {
-    return await supabaseFn();
+    const res = await supabaseFn();
+    lastSupabaseError = null;
+    supabaseFailedAt = 0;
+    return res;
   } catch (err) {
     if (err instanceof UserError) throw err;
     supabaseFailedAt = Date.now();
-    console.error("[Supabase fallback -> local store]", err instanceof Error ? err.message : err);
+    lastSupabaseError = err instanceof Error ? err.message : String(err);
+    console.error("[Supabase fallback -> local store]", lastSupabaseError);
     return localFn();
   }
 }
@@ -60,7 +85,7 @@ export async function runWithDbFallback<T>(supabaseFn: () => Promise<T>, localFn
 function fail(error: { message: string } | null): asserts error is null {
   if (error) {
     console.error("Database error:", error.message);
-    throw new Error("Ma’lumotlar bazasida xatolik yuz berdi");
+    throw new Error(error.message || "Ma’lumotlar bazasida xatolik yuz berdi");
   }
 }
 
@@ -424,15 +449,29 @@ export async function getTestMaxScore(testId: string): Promise<number | null> {
   return map[testId] ?? null;
 }
 
+function normalizeBotToken(raw: string | undefined): string {
+  let t = cleanEnvValue(raw);
+  if (/^bot\d+:/i.test(t)) t = t.slice(3);
+  return t.trim();
+}
+
+function maskToken(token: string): string {
+  if (!token) return "";
+  if (token.length <= 12) return "****";
+  return `${token.slice(0, 6)}...${token.slice(-4)}`;
+}
+
 export async function getTelegramBotToken(): Promise<string> {
-  const envToken = process.env["TELEGRAM_BOT_TOKEN"]?.trim();
-  if (envToken) return envToken;
   try {
     const raw = await getSettingValue("telegram_bot_token");
-    return typeof raw === "string" ? raw.trim() : "";
+    if (typeof raw === "string") {
+      const cleaned = normalizeBotToken(raw);
+      if (cleaned) return cleaned;
+    }
   } catch {
-    return "";
+    /* fall through to env */
   }
+  return normalizeBotToken(process.env["TELEGRAM_BOT_TOKEN"]);
 }
 
 export async function getChatIds(): Promise<string[]> {
@@ -506,6 +545,9 @@ export async function teacherOverview() {
   return {
     chatIds,
     botReady: Boolean(botToken),
+    botTokenMasked: maskToken(botToken),
+    storageMode: shouldUseSupabase() ? ("supabase" as const) : ("local" as const),
+    dbError: lastSupabaseError,
     tests: testRows.map((x) => ({
       id: x.id,
       grade: x.grade,
@@ -563,6 +605,76 @@ export async function listResults(testId: string | null) {
     correctCount: a.correct_count ?? 0,
     total: a.total_count ?? 0,
   }));
+}
+
+export async function getQaydnomaReport(testId: string, className: string | null) {
+  const targetClass = className?.trim().toLowerCase() || "";
+  const [bundle, maxScores] = await Promise.all([
+    runWithDbFallback(
+      async () => {
+        const [testRes, qsRes, attRes] = await Promise.all([
+          supabaseAdmin.from("tests").select("*").eq("id", testId).maybeSingle(),
+          supabaseAdmin.from("questions").select("*").eq("test_id", testId).order("number"),
+          supabaseAdmin
+            .from("attempts")
+            .select("*")
+            .eq("test_id", testId)
+            .not("submitted_at", "is", null)
+            .limit(1000),
+        ]);
+        fail(testRes.error);
+        fail(qsRes.error);
+        fail(attRes.error);
+        return {
+          test: testRes.data,
+          questions: qsRes.data ?? [],
+          attempts: attRes.data ?? [],
+        };
+      },
+      async () => {
+        const [test, questions, attempts] = await Promise.all([
+          localFindTest(testId),
+          localQuestionsForTest(testId),
+          localListResults(testId),
+        ]);
+        return { test, questions, attempts };
+      },
+    ),
+    getTestMaxScores(),
+  ]);
+
+  if (!bundle.test) throw new UserError("Test topilmadi");
+
+  const filteredAttempts = targetClass
+    ? bundle.attempts.filter((a) => a.class_name.trim().toLowerCase() === targetClass)
+    : bundle.attempts;
+
+  const report = buildQaydnomaReport(
+    bundle.questions.map((q) => ({
+      id: q.id,
+      number: q.number,
+      level: q.level,
+      points: Number(q.points),
+      correct: q.correct,
+    })),
+    filteredAttempts.map((a) => ({
+      id: a.id,
+      firstName: a.first_name,
+      lastName: a.last_name,
+      className: a.class_name,
+      answers: asAnswers(a.answers),
+    })),
+    maxScores[testId] ?? null,
+  );
+
+  return {
+    testTitle: bundle.test.title,
+    subject: bundle.test.subject,
+    kind: bundle.test.kind,
+    grade: bundle.test.grade,
+    className: className?.trim() || `${bundle.test.grade}`,
+    ...report,
+  };
 }
 
 export const db = supabaseAdmin;

@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { ChevronDown, ImagePlus, LogOut, Pencil, Plus, Save, Send, Trash2 } from "lucide-react";
+import { ChevronDown, FileDown, ImagePlus, LogOut, Pencil, Plus, Printer, Save, Send, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import { Brand } from "@/components/brand";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   formatTashkent,
   fromTashkentInput,
@@ -17,12 +18,14 @@ import {
   toTashkentInput,
   type Level,
 } from "@/lib/exam-logic";
+import { downloadQaydnomaPdf, printQaydnomaHtml, type QaydnomaMeta } from "@/lib/qaydnoma-pdf";
 import {
   panelDeleteQuestion,
   panelDeleteResult,
   panelDeleteTest,
   panelImport,
   panelOverview,
+  panelQaydnoma,
   panelResults,
   panelSaveBotToken,
   panelSaveChatIds,
@@ -184,6 +187,12 @@ function Dashboard({ pw, onLogout }: { pw: string; onLogout: () => void }) {
       </nav>
       {q.isPending && <div className="card-soft h-40 animate-pulse" />}
       {q.isError && <p className="card-soft p-6 font-bold">Ma’lumotlarni yuklab bo‘lmadi.</p>}
+      {q.data && q.data.storageMode === "local" && typeof window !== "undefined" && !/^(localhost|127\.0\.0\.1)$/.test(window.location.hostname) && (
+        <div className="mb-4 rounded-2xl border border-destructive/30 bg-destructive/10 p-4 text-sm font-bold text-destructive">
+          Diqqat: Sayt hozir vaqtinchalik xotira rejimida ishlayapti — Vercel muhitida Supabase ulanmagan
+          {q.data.dbError ? ` (${q.data.dbError})` : " (SUPABASE_SERVICE_ROLE_KEY tekshiring)"}. Doimiy saqlash uchun Vercel Environment Variables ga to‘g‘ri SUPABASE_URL va SUPABASE_SERVICE_ROLE_KEY kiriting.
+        </div>
+      )}
       {q.data && tab === "Testlar" && <Tests data={q.data} pw={pw} onLogout={onLogout} />}
       {q.data && tab === "Natijalar" && <Results tests={q.data.tests} pw={pw} onLogout={onLogout} />}
       {q.data && tab === "Telegram" && <Telegram data={q.data} pw={pw} onLogout={onLogout} />}
@@ -764,11 +773,73 @@ function QuestionForm(props: { pw: string; onLogout: () => void; testId: string;
   );
 }
 
+const META_KEY = "m14_qaydnoma_meta";
+type QaydnomaReportData = NonNullable<Awaited<ReturnType<typeof panelQaydnoma>>["data"]>;
+
+function sortClassNames(list: string[]): string[] {
+  return [...list].sort((a, b) => {
+    const ma = a.match(/^(\d+)(.*)$/);
+    const mb = b.match(/^(\d+)(.*)$/);
+    if (ma && mb) {
+      const na = Number(ma[1]);
+      const nb = Number(mb[1]);
+      if (na !== nb) return na - nb;
+      return ma[2]!.localeCompare(mb[2]!);
+    }
+    return a.localeCompare(b);
+  });
+}
+
 function Results({ tests, pw, onLogout }: { tests: PTest[]; pw: string; onLogout: () => void }) {
   const run = useRun(pw, onLogout);
   const listFn = useServerFn(panelResults);
   const delFn = useServerFn(panelDeleteResult);
+  const qaydnomaFn = useServerFn(panelQaydnoma);
   const [testId, setTestId] = useState("");
+  const [classFilter, setClassFilter] = useState("");
+  const [report, setReport] = useState<QaydnomaReportData | null>(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [meta, setMeta] = useState<QaydnomaMeta>({
+    schoolName: "Xovos tumani 14-umumta'lim maktabi",
+    classLabel: "",
+    subjectName: "informatika va AT",
+    termLabel: "1-Chorak CHSB-1",
+    groupLabel: "1-GURUH",
+    teacherName: "D.To'rayev",
+    oibdoName: "B.Alimov",
+    metodName: "D.To'rayev",
+  });
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(META_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as Partial<QaydnomaMeta>;
+        setMeta((p) => ({ ...p, ...saved }));
+      }
+    } catch {
+      /* ignore broken saved meta */
+    }
+  }, []);
+
+  const updateMeta = <K extends keyof QaydnomaMeta>(k: K, v: QaydnomaMeta[K]) => {
+    setMeta((p) => {
+      const next = { ...p, [k]: v };
+      try {
+        localStorage.setItem(META_KEY, JSON.stringify({
+          schoolName: next.schoolName,
+          groupLabel: next.groupLabel,
+          teacherName: next.teacherName,
+          oibdoName: next.oibdoName,
+          metodName: next.metodName,
+        }));
+      } catch {
+        /* ignore storage quota */
+      }
+      return next;
+    });
+  };
+
   const q = useQuery({
     queryKey: ["panel", pw, "results", testId],
     queryFn: async () => {
@@ -778,9 +849,53 @@ function Results({ tests, pw, onLogout }: { tests: PTest[]; pw: string; onLogout
     },
     refetchInterval: 20_000,
   });
+
+  const classes = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of q.data ?? []) {
+      const c = r.className.trim();
+      if (c) s.add(c);
+    }
+    return sortClassNames([...s]);
+  }, [q.data]);
+
+  const filtered = useMemo(() => {
+    const list = q.data ?? [];
+    if (!classFilter) return list;
+    return list.filter((r) => r.className.trim().toLowerCase() === classFilter.toLowerCase());
+  }, [q.data, classFilter]);
+
+  const openQaydnoma = async () => {
+    let targetTestId = testId;
+    if (!targetTestId) {
+      if (tests.length === 1 && tests[0]) {
+        targetTestId = tests[0].id;
+        setTestId(targetTestId);
+      } else {
+        toast.error("Qaydnoma chiqarish uchun avval yuqoridan testni tanlang");
+        return;
+      }
+    }
+    setPdfBusy(true);
+    const data = await run(() => qaydnomaFn({ data: { pw, testId: targetTestId, className: classFilter || null } }));
+    setPdfBusy(false);
+    if (!data) return;
+    if (data.rows.length === 0) {
+      toast.error("Tanlangan test va sinf bo‘yicha natijalar topilmadi");
+      return;
+    }
+    setMeta((p) => ({
+      ...p,
+      classLabel: classFilter || data.className,
+      subjectName: data.subject || p.subjectName,
+      termLabel: data.testTitle || `${data.kind}`,
+    }));
+    setReport(data);
+  };
+
   return (
     <div className="card-soft p-4 sm:p-5">
-      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(140px,200px)_auto] sm:items-end">
         <Field label="Test">
           <select className="field" value={testId} onChange={(e) => setTestId(e.target.value)}>
             <option value="">Barcha testlar</option>
@@ -791,8 +906,21 @@ function Results({ tests, pw, onLogout }: { tests: PTest[]; pw: string; onLogout
             ))}
           </select>
         </Field>
-        <p className="pb-2 text-sm font-bold text-muted-foreground">Jami: {q.data?.length ?? 0} ta natija (oxirgi 500 ta)</p>
+        <Field label="Sinf">
+          <select className="field" value={classFilter} onChange={(e) => setClassFilter(e.target.value)}>
+            <option value="">Barcha sinflar</option>
+            {classes.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <button type="button" className="btn-primary py-2.5 text-sm" disabled={pdfBusy} onClick={() => void openQaydnoma()}>
+          <FileDown className="h-4 w-4" /> PDF (Qaydnoma)
+        </button>
       </div>
+      <p className="mt-2 text-sm font-bold text-muted-foreground">Jami: {filtered.length} ta natija</p>
       <div className="mt-4 overflow-x-auto">
         <table className="w-full min-w-[640px] text-left text-sm">
           <thead>
@@ -807,7 +935,7 @@ function Results({ tests, pw, onLogout }: { tests: PTest[]; pw: string; onLogout
             </tr>
           </thead>
           <tbody>
-            {(q.data ?? []).map((r) => (
+            {filtered.map((r) => (
               <tr key={r.id} className="border-b border-border/60 font-semibold">
                 <td className="py-2 pr-3 font-extrabold">{r.name}</td>
                 <td className="py-2 pr-3">{r.className}</td>
@@ -837,8 +965,125 @@ function Results({ tests, pw, onLogout }: { tests: PTest[]; pw: string; onLogout
             ))}
           </tbody>
         </table>
-        {q.data?.length === 0 && <p className="py-8 text-center font-bold text-muted-foreground">Hozircha natija yo‘q.</p>}
+        {filtered.length === 0 && <p className="py-8 text-center font-bold text-muted-foreground">Hozircha natija yo‘q.</p>}
       </div>
+
+      <Dialog open={!!report} onOpenChange={(o) => !o && setReport(null)}>
+        <DialogContent className="max-h-[92vh] max-w-5xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Qaydnoma (PDF ko‘rinish)</DialogTitle>
+            <DialogDescription>
+              Ma’lumotlarni tekshiring va kerak bo‘lsa tahrirlab, PDF yuklab oling yoki chop eting.
+            </DialogDescription>
+          </DialogHeader>
+          {report && (
+            <div className="grid gap-4">
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="Maktab nomi" className="sm:col-span-2">
+                  <input className="field" value={meta.schoolName} onChange={(e) => updateMeta("schoolName", e.target.value)} />
+                </Field>
+                <Field label="Sinf">
+                  <input className="field" value={meta.classLabel} onChange={(e) => updateMeta("classLabel", e.target.value)} />
+                </Field>
+                <Field label="Guruh (ixtiyoriy)">
+                  <input className="field" value={meta.groupLabel} onChange={(e) => updateMeta("groupLabel", e.target.value)} placeholder="1-GURUH" />
+                </Field>
+                <Field label="Fan nomi">
+                  <input className="field" value={meta.subjectName} onChange={(e) => updateMeta("subjectName", e.target.value)} />
+                </Field>
+                <Field label="Chorak / Test" className="sm:col-span-2">
+                  <input className="field" value={meta.termLabel} onChange={(e) => updateMeta("termLabel", e.target.value)} />
+                </Field>
+                <Field label="Fan o‘qituvchisi">
+                  <input className="field" value={meta.teacherName} onChange={(e) => updateMeta("teacherName", e.target.value)} />
+                </Field>
+                <Field label="O‘IBDO‘">
+                  <input className="field" value={meta.oibdoName} onChange={(e) => updateMeta("oibdoName", e.target.value)} />
+                </Field>
+                <Field label="Metod birlashma rahbari">
+                  <input className="field" value={meta.metodName} onChange={(e) => updateMeta("metodName", e.target.value)} />
+                </Field>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-border bg-white p-2 text-xs text-black">
+                <table className="w-full border-collapse text-center">
+                  <thead>
+                    <tr className="bg-gray-100 font-bold">
+                      <th rowSpan={2} className="border border-black px-1 py-1">№</th>
+                      <th rowSpan={2} className="border border-black px-2 py-1 text-left">O‘quvchining ismi familiyasi</th>
+                      <th rowSpan={2} className="border border-black bg-yellow-400 px-1.5 py-1">JAMI</th>
+                      {report.questions.map((qn) => (
+                        <th key={qn.number} className="border border-black px-1 py-0.5">
+                          {qn.number}-{qn.level}
+                        </th>
+                      ))}
+                      <th rowSpan={2} className="border border-black px-1 py-1">Bilish<br />{report.levelMax.B}-ball</th>
+                      <th rowSpan={2} className="border border-black px-1 py-1">Qo‘llash<br />{report.levelMax.Q}-ball</th>
+                      <th rowSpan={2} className="border border-black px-1 py-1">Mulohaza<br />{report.levelMax.M}-ball</th>
+                      <th rowSpan={2} className="border border-black px-1 py-1">Jami {report.maxScore} ball</th>
+                    </tr>
+                    <tr className="bg-gray-50 font-bold">
+                      {report.questions.map((qn) => (
+                        <th key={qn.number} className="border border-black px-1 py-0.5">{qn.points}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.rows.map((r) => (
+                      <tr key={r.id}>
+                        <td className="border border-black px-1 py-0.5">{r.index}</td>
+                        <td className="border border-black px-2 py-0.5 text-left whitespace-nowrap">{r.fullName}</td>
+                        <td className="border border-black bg-yellow-200 px-1.5 py-0.5 font-bold">{r.totalScore}</td>
+                        {r.questionScores.map((s, i) => (
+                          <td key={i} className="border border-black px-1 py-0.5">{s}</td>
+                        ))}
+                        <td className="border border-black px-1 py-0.5 font-bold">{r.levelScores.B}</td>
+                        <td className="border border-black px-1 py-0.5 font-bold">{r.levelScores.Q}</td>
+                        <td className="border border-black px-1 py-0.5 font-bold">{r.levelScores.M}</td>
+                        <td className="border border-black px-1 py-0.5 font-bold">{r.totalScore}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    try {
+                      printQaydnomaHtml(report, meta);
+                    } catch (e) {
+                      toast.error(e instanceof Error ? e.message : "Chop etib bo‘lmadi");
+                    }
+                  }}
+                >
+                  <Printer className="h-4 w-4" /> Chop etish
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary py-2 text-sm"
+                  disabled={pdfBusy}
+                  onClick={async () => {
+                    setPdfBusy(true);
+                    try {
+                      await downloadQaydnomaPdf(report, meta);
+                      toast.success("PDF yuklab olindi");
+                    } catch (e) {
+                      toast.error(e instanceof Error ? e.message : "PDF yaratib bo‘lmadi");
+                    } finally {
+                      setPdfBusy(false);
+                    }
+                  }}
+                >
+                  <FileDown className="h-4 w-4" /> PDF yuklab olish
+                </button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -850,7 +1095,24 @@ function Telegram({ data, pw, onLogout }: { data: Overview; pw: string; onLogout
   const testFn = useServerFn(panelTestTelegram);
   const [ids, setIds] = useState(data.chatIds);
   const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
   const labels = ["1-ID (o‘zingiz)", "2-ID (ustoz)", "3-ID", "4-ID"];
+
+  const saveAll = async (silent = false) => {
+    setBusy(true);
+    try {
+      if (token.trim()) {
+        const okToken = await run(() => saveTokenFn({ data: { pw, token } }), silent ? undefined : "Bot tokeni saqlandi");
+        if (!okToken) return false;
+        setToken("");
+      }
+      const okIds = await run(() => saveFn({ data: { pw, ids } }), silent ? undefined : "Telegram sozlamalari saqlandi");
+      return Boolean(okIds);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="card-soft grid gap-4 p-5">
       <div>
@@ -859,7 +1121,9 @@ function Telegram({ data, pw, onLogout }: { data: Overview; pw: string; onLogout
           Har bir o‘quvchi testni tugatganda natija (to‘g‘ri/noto‘g‘ri soni va balli) shu ID larga botdan keladi. ID egasi avval botga kirib <b>/start</b> bosgan bo‘lishi shart. O‘z ID raqamini Telegramdagi <b>@userinfobot</b> orqali bilish mumkin.
         </p>
         {data.botReady ? (
-          <p className="mt-2 rounded-xl bg-success-soft p-3 text-sm font-bold text-success">Bot tokeni ulangan — natijalar yuboriladi.</p>
+          <p className="mt-2 rounded-xl bg-success-soft p-3 text-sm font-bold text-success">
+            Bot tokeni saqlangan ({data.botTokenMasked}) — natijalar yuboriladi.
+          </p>
         ) : (
           <p className="mt-2 rounded-xl bg-destructive/10 p-3 text-sm font-bold text-destructive">Bot tokeni saqlanmagan — quyiga @BotFather tokenini kiriting.</p>
         )}
@@ -871,13 +1135,13 @@ function Telegram({ data, pw, onLogout }: { data: Overview; pw: string; onLogout
             className="field"
             value={token}
             onChange={(e) => setToken(e.target.value)}
-            placeholder={data.botReady ? "Yangi token bilan almashtirish (ixtiyoriy)" : "123456789:ABCdef..."}
+            placeholder={data.botReady ? `Saqlangan: ${data.botTokenMasked} (almashtirish uchun yangisini yozing)` : "123456789:ABCdef..."}
           />
         </Field>
         <button
           type="button"
           className="btn-ghost py-2.5"
-          disabled={!token.trim()}
+          disabled={busy || !token.trim()}
           onClick={async () => {
             const ok = await run(() => saveTokenFn({ data: { pw, token } }), "Bot tokeni saqlandi");
             if (ok) setToken("");
@@ -894,13 +1158,16 @@ function Telegram({ data, pw, onLogout }: { data: Overview; pw: string; onLogout
         ))}
       </div>
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-primary py-2 text-sm" onClick={() => void run(() => saveFn({ data: { pw, ids } }), "ID lar saqlandi")}>
-          <Save className="h-4 w-4" /> ID larni saqlash
+        <button type="button" className="btn-primary py-2 text-sm" disabled={busy} onClick={() => void saveAll(false)}>
+          <Save className="h-4 w-4" /> Saqlash
         </button>
         <button
           type="button"
           className="btn-ghost"
+          disabled={busy}
           onClick={async () => {
+            const saved = await saveAll(true);
+            if (!saved) return;
             const r = await run(() => testFn({ data: { pw } }));
             if (!r) return;
             if (r.length === 0) toast.error("Hech qanday ID saqlanmagan");

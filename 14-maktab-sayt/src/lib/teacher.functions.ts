@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { assertTeacher, listResults, notifyTelegram, teacherOverview, UserError } from "./exam.server";
+import { assertTeacher, getQaydnomaReport, listResults, notifyTelegram, teacherOverview, UserError } from "./exam.server";
 import * as t from "./teacher.server";
 
 const pw = z.string().min(1).max(200);
@@ -30,6 +30,10 @@ export const panelOverview = createServerFn({ method: "POST" })
 export const panelResults = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ pw, testId: uuid.nullable() }).parse(d))
   .handler(async ({ data }) => guarded(data.pw, () => listResults(data.testId)));
+
+export const panelQaydnoma = createServerFn({ method: "POST" })
+  .inputValidator((d) => z.object({ pw, testId: uuid, className: z.string().max(20).nullable() }).parse(d))
+  .handler(async ({ data }) => guarded(data.pw, () => getQaydnomaReport(data.testId, data.className)));
 
 export const panelSaveTest = createServerFn({ method: "POST" })
   .inputValidator((d) =>

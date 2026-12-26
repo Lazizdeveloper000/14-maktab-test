@@ -177,7 +177,12 @@ function LoginCard({ onSave }: { onSave: (p: Profile) => void }) {
       toast.error("Ism va familiyangizni to‘liq yozing");
       return;
     }
-    onSave({ firstName: firstName.trim(), lastName: lastName.trim(), grade, letter: letter.trim().toUpperCase() || "A" });
+    const cleanLetter = letter.trim().toUpperCase();
+    if (!cleanLetter) {
+      toast.error("Sinf harfini kiriting (masalan: A, B, V)");
+      return;
+    }
+    onSave({ firstName: firstName.trim(), lastName: lastName.trim(), grade, letter: cleanLetter });
   };
 
   return (
@@ -212,7 +217,12 @@ function LoginCard({ onSave }: { onSave: (p: Profile) => void }) {
         </label>
         <label className="grid gap-1 text-sm font-bold">
           Sinf harfi
-          <input className="field lg:w-24" value={letter} onChange={(e) => setLetter(e.target.value.slice(0, 2))} placeholder="A" />
+          <input
+            className="field lg:w-24"
+            value={letter}
+            onChange={(e) => setLetter(e.target.value.toUpperCase().replace(/[^A-ZА-ЯЁЎҚҒҲ0-9]/g, "").slice(0, 3))}
+            placeholder="A"
+          />
         </label>
         <button type="submit" className="btn-primary">
           Kirish

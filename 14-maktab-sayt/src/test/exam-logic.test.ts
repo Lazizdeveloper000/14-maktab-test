@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildQaydnomaReport,
   codeMatches,
   fromTashkentInput,
   parseQuestionsText,
@@ -68,5 +69,33 @@ describe("pasted questions", () => {
     expect(r[0]).toMatchObject({ number: 1, level: "B", text: "Poytaxt qaysi?", correct: "C" });
     expect(r[0]?.options.map((o) => o.text)).toEqual(["Buxoro", "Xiva", "Toshkent", "Qarshi"]);
     expect(r[1]).toMatchObject({ number: 2, level: "Q", correct: "B" });
+  });
+});
+
+describe("qaydnoma report", () => {
+  it("computes per-question scores and B/Q/M level totals", () => {
+    const qs = [
+      { id: "q1", number: 1, level: "B", points: 2, correct: "A" },
+      { id: "q2", number: 2, level: "Q", points: 2.4, correct: "B" },
+      { id: "q3", number: 3, level: "M", points: 5, correct: "C" },
+    ];
+    const report = buildQaydnomaReport(qs, [
+      {
+        id: "a1",
+        firstName: "Naima",
+        lastName: "Nabiyeva",
+        className: "11-B",
+        answers: { q1: "A", q2: "D", q3: "C" },
+      },
+    ]);
+    expect(report.maxScore).toBe(9.4);
+    expect(report.levelMax).toEqual({ B: 2, Q: 2.4, M: 5 });
+    expect(report.rows[0]).toMatchObject({
+      index: 1,
+      fullName: "Nabiyeva Naima",
+      questionScores: [2, 0, 5],
+      levelScores: { B: 2, Q: 0, M: 5 },
+      totalScore: 7,
+    });
   });
 });

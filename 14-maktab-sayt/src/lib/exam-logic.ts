@@ -144,3 +144,113 @@ export function fromTashkentInput(value: string): string | null {
   const d = new Date(`${value.length === 16 ? value + ":00" : value}+05:00`);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
+
+export type QaydnomaQuestion = {
+  number: number;
+  level: string;
+  points: number;
+};
+
+export type QaydnomaRow = {
+  index: number;
+  id: string;
+  fullName: string;
+  className: string;
+  questionScores: number[];
+  levelScores: { B: number; Q: number; M: number };
+  totalScore: number;
+};
+
+export type QaydnomaReport = {
+  questions: QaydnomaQuestion[];
+  totalQuestions: number;
+  maxScore: number;
+  levelMax: { B: number; Q: number; M: number };
+  rows: QaydnomaRow[];
+};
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+export function buildQaydnomaReport(
+  questions: { id: string; number: number; level: string; points: number; correct: string | null }[],
+  attempts: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    className: string;
+    answers: Record<string, string>;
+  }[],
+  targetMax?: number | null,
+): QaydnomaReport {
+  const sortedQs = [...questions].sort((a, b) => a.number - b.number);
+  const rawMax = sortedQs.reduce((s, q) => s + Number(q.points), 0);
+  const useTarget = typeof targetMax === "number" && Number.isFinite(targetMax) && targetMax > 0 && rawMax > 0;
+  const scale = useTarget ? targetMax / rawMax : 1;
+  const maxScore = useTarget ? round1(targetMax) : round1(rawMax);
+
+  const scaledQs: QaydnomaQuestion[] = sortedQs.map((q) => ({
+    number: q.number,
+    level: q.level,
+    points: round1(Number(q.points) * scale),
+  }));
+
+  let rawB = 0;
+  let rawQ = 0;
+  let rawM = 0;
+  for (const q of sortedQs) {
+    const pts = Number(q.points);
+    if (q.level === "B") rawB += pts;
+    else if (q.level === "Q") rawQ += pts;
+    else if (q.level === "M") rawM += pts;
+  }
+
+  const levelMax = {
+    B: round1(rawB * scale),
+    Q: round1(rawQ * scale),
+    M: round1(rawM * scale),
+  };
+
+  const sortedAttempts = [...attempts].sort((a, b) =>
+    `${a.lastName} ${a.firstName}`.localeCompare(`${b.lastName} ${b.firstName}`),
+  );
+
+  const rows: QaydnomaRow[] = sortedAttempts.map((a, idx) => {
+    let earnedB = 0;
+    let earnedQ = 0;
+    let earnedM = 0;
+    let earnedTotal = 0;
+
+    const questionScores = sortedQs.map((q) => {
+      const ok = !!q.correct && a.answers[q.id] === q.correct;
+      if (!ok) return 0;
+      const pts = Number(q.points);
+      earnedTotal += pts;
+      if (q.level === "B") earnedB += pts;
+      else if (q.level === "Q") earnedQ += pts;
+      else if (q.level === "M") earnedM += pts;
+      return round1(pts * scale);
+    });
+
+    return {
+      index: idx + 1,
+      id: a.id,
+      fullName: `${a.lastName} ${a.firstName}`.trim(),
+      className: a.className,
+      questionScores,
+      levelScores: {
+        B: round1(earnedB * scale),
+        Q: round1(earnedQ * scale),
+        M: round1(earnedM * scale),
+      },
+      totalScore: round1(earnedTotal * scale),
+    };
+  });
+
+  return {
+    questions: scaledQs,
+    totalQuestions: sortedQs.length,
+    maxScore,
+    levelMax,
+    rows,
+  };
+}

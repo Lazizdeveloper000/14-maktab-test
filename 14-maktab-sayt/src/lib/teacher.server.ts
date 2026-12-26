@@ -209,5 +209,10 @@ export async function saveChatIds(ids: string[]) {
 }
 
 export async function saveBotToken(token: string) {
-  await setSettingValue("telegram_bot_token", token.trim());
+  let cleaned = token.trim();
+  if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (/^bot\d+:/i.test(cleaned)) cleaned = cleaned.slice(3).trim();
+  await setSettingValue("telegram_bot_token", cleaned);
 }
